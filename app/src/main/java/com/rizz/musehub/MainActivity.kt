@@ -1,10 +1,14 @@
 package com.rizz.musehub
 
+import android.content.ActivityNotFoundException
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -16,6 +20,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -37,6 +42,15 @@ class MainActivity : AppCompatActivity() {
     private val accounts = mutableListOf<Account>()
     private val webViews = LinkedHashMap<String, WebView>()
     private var activeId: String? = null
+
+    // callback dari <input type="file"> di web muse, dikirim balik setelah picker selesai
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        pendingFileCallback?.onReceiveValue(uris)
+        pendingFileCallback = null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,7 +91,14 @@ class MainActivity : AppCompatActivity() {
     private fun activate(id: String) {
         val acc = accounts.firstOrNull { it.id == id } ?: return
         val wv = webViews.getOrPut(id) { createWebView(acc) }
-        webViews.forEach { (k, v) -> v.visibility = if (k == id) View.VISIBLE else View.GONE }
+
+        // yang ga aktif di-pause biar ga makan CPU dan baterai di background
+        webViews.forEach { (k, v) ->
+            val on = k == id
+            v.visibility = if (on) View.VISIBLE else View.GONE
+            if (on) v.onResume() else v.onPause()
+        }
+
         if (wv.url == null) wv.loadUrl(store.baseUrl)
         activeId = id
         titleView.text = acc.name
@@ -87,23 +108,65 @@ class MainActivity : AppCompatActivity() {
     private fun createWebView(acc: Account): WebView {
         val wv = WebView(this)
         ProfileManager.bind(wv, acc.id) // harus sebelum loadUrl
-        wv.setBackgroundColor(Color.TRANSPARENT)
+
+        // tampilan & scroll
+        wv.setBackgroundColor(ContextCompat.getColor(this, R.color.bg_base))
+        wv.isVerticalScrollBarEnabled = false
+        wv.isHorizontalScrollBarEnabled = false
+        wv.overScrollMode = View.OVER_SCROLL_NEVER
+
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
+
         wv.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 progress.visibility = View.GONE
             }
         }
+
         wv.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progress.progress = newProgress
                 progress.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
             }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                // kalau ada picker sebelumnya yang belum kelar, tutup dulu
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
+
+                val intent = try {
+                    fileChooserParams?.createIntent()
+                } catch (e: Exception) {
+                    null
+                }
+
+                if (intent == null) {
+                    pendingFileCallback = null
+                    filePathCallback?.onReceiveValue(null)
+                    return true
+                }
+
+                return try {
+                    filePicker.launch(intent)
+                    true
+                } catch (e: ActivityNotFoundException) {
+                    pendingFileCallback = null
+                    filePathCallback?.onReceiveValue(null)
+                    Toast.makeText(this@MainActivity, "ga ada aplikasi buat pilih file", Toast.LENGTH_SHORT).show()
+                    true
+                }
+            }
         }
+
         container.addView(
             wv,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -208,14 +271,18 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         webViews.values.forEach { it.onPause() }
+        webViews.values.firstOrNull()?.pauseTimers() // timer JS global, cukup sekali
     }
 
     override fun onResume() {
         super.onResume()
-        webViews.values.forEach { it.onResume() }
+        webViews.values.firstOrNull()?.resumeTimers()
+        activeId?.let { webViews[it]?.onResume() }
     }
 
     override fun onDestroy() {
+        pendingFileCallback?.onReceiveValue(null)
+        pendingFileCallback = null
         webViews.values.forEach { it.destroy() }
         webViews.clear()
         super.onDestroy()
