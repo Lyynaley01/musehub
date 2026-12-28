@@ -5,3 +5,5 @@ build/
 app/build/
 .idea/
 build.log
+*.jks
+*.b64
