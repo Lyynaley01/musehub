@@ -24,6 +24,10 @@ class AccountStore(context: Context) {
         prefs.edit().putString("accounts", arr.toString()).apply()
     }
 
+   var busySel: String
+    get() = prefs.getString("busySel", "") ?: ""
+    set(value) { prefs.edit().putString("busySel", value).apply() }
+
     var baseUrl: String
         get() = prefs.getString("url", DEFAULT_URL) ?: DEFAULT_URL
         set(value) { prefs.edit().putString("url", value).apply() }

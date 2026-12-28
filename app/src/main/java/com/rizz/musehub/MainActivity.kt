@@ -1,8 +1,12 @@
 package com.rizz.musehub
 
+import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
@@ -27,6 +31,7 @@ import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import org.json.JSONObject
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -34,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var store: AccountStore
     private lateinit var container: FrameLayout
     private lateinit var titleView: TextView
+    private lateinit var watchBtn: TextView
     private lateinit var progress: ProgressBar
     private lateinit var navChat: LinearLayout
     private lateinit var navAccounts: LinearLayout
@@ -43,7 +49,6 @@ class MainActivity : AppCompatActivity() {
     private val webViews = LinkedHashMap<String, WebView>()
     private var activeId: String? = null
 
-    // callback dari <input type="file"> di web muse, dikirim balik setelah picker selesai
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -52,26 +57,35 @@ class MainActivity : AppCompatActivity() {
         pendingFileCallback = null
     }
 
+    private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        Notifier.channels(this)
 
         store = AccountStore(this)
         container = findViewById(R.id.container)
         titleView = findViewById(R.id.title)
+        watchBtn = findViewById(R.id.watchBtn)
         progress = findViewById(R.id.progress)
         navChat = findViewById(R.id.navChat)
         navAccounts = findViewById(R.id.navAccounts)
         navSettings = findViewById(R.id.navSettings)
 
+        watchBtn.setOnClickListener { toggleWatch() }
         navChat.setOnClickListener { activeId?.let { activate(it) } ?: showAccounts() }
         navAccounts.setOnClickListener { showAccounts() }
         navSettings.setOnClickListener { showSettings() }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                val wv = activeId?.let { webViews[it] }
-                if (wv != null && wv.canGoBack()) wv.goBack() else finish()
+                val wv = activeWv()
+                when {
+                    wv != null && wv.canGoBack() -> wv.goBack()
+                    WatchStore.all(this@MainActivity).isNotEmpty() -> moveTaskToBack(true)
+                    else -> finish()
+                }
             }
         })
 
@@ -80,36 +94,59 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "webview ini ga support multi-profile, session kebagi", Toast.LENGTH_LONG).show()
         }
 
-        if (accounts.isEmpty()) {
-            titleView.text = "belum ada akun"
-            promptAdd()
-        } else {
-            activate(accounts.first().id)
+        when {
+            accounts.isEmpty() -> {
+                titleView.text = "belum ada akun"
+                promptAdd()
+            }
+            intent?.hasExtra("acc") == true -> handleOpen(intent)
+            else -> activate(accounts.first().id)
         }
     }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOpen(intent)
+    }
+
+    // dibuka dari notif: langsung ke akun dan chat yang selesai
+    private fun handleOpen(intent: Intent?) {
+        if (intent == null) return
+        val accId = intent.getStringExtra("acc") ?: return
+        val url = intent.getStringExtra("url")
+        if (accounts.none { it.id == accId }) return
+        activate(accId)
+        if (url != null) webViews[accId]?.loadUrl(url)
+        intent.removeExtra("acc")
+    }
+
+    private fun activeWv(): WebView? = activeId?.let { webViews[it] }
 
     private fun activate(id: String) {
         val acc = accounts.firstOrNull { it.id == id } ?: return
         val wv = webViews.getOrPut(id) { createWebView(acc) }
-
-        // yang ga aktif di-pause biar ga makan CPU dan baterai di background
-        webViews.forEach { (k, v) ->
-            val on = k == id
-            v.visibility = if (on) View.VISIBLE else View.GONE
-            if (on) v.onResume() else v.onPause()
-        }
-
-        if (wv.url == null) wv.loadUrl(store.baseUrl)
         activeId = id
+        if (wv.url == null) wv.loadUrl(store.baseUrl)
         titleView.text = acc.name
         highlight(navChat)
+        applyLifecycle()
+        updateWatchBtn()
+    }
+
+    // webview yang ga aktif tetap jalan kalau ada chat yang dipantau, selain itu di-pause
+    private fun applyLifecycle() {
+        val watching = WatchStore.all(this).isNotEmpty()
+        webViews.forEach { (k, v) ->
+            v.visibility = if (k == activeId) View.VISIBLE else View.GONE
+            if (watching || k == activeId) v.onResume() else v.onPause()
+        }
     }
 
     private fun createWebView(acc: Account): WebView {
         val wv = WebView(this)
-        ProfileManager.bind(wv, acc.id) // harus sebelum loadUrl
+        ProfileManager.bind(wv, acc.id)
 
-        // tampilan & scroll
         wv.setBackgroundColor(ContextCompat.getColor(this, R.color.bg_base))
         wv.isVerticalScrollBarEnabled = false
         wv.isHorizontalScrollBarEnabled = false
@@ -122,9 +159,14 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
         }
 
+        wv.addJavascriptInterface(WatchBridge(acc.id, applicationContext), "MuseHub")
+
         wv.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 progress.visibility = View.GONE
+                view?.evaluateJavascript("window.__mhBusySel=${JSONObject.quote(store.busySel)};", null)
+                view?.evaluateJavascript(WatchJs.SCRIPT, null)
+                if (view != null && view === activeWv()) updateWatchBtn()
             }
         }
 
@@ -139,7 +181,6 @@ class MainActivity : AppCompatActivity() {
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
-                // kalau ada picker sebelumnya yang belum kelar, tutup dulu
                 pendingFileCallback?.onReceiveValue(null)
                 pendingFileCallback = filePathCallback
 
@@ -161,7 +202,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: ActivityNotFoundException) {
                     pendingFileCallback = null
                     filePathCallback?.onReceiveValue(null)
-                    Toast.makeText(this@MainActivity, "ga ada aplikasi buat pilih file", Toast.LENGTH_SHORT).show()
+                    toast("ga ada aplikasi buat pilih file")
                     true
                 }
             }
@@ -173,6 +214,40 @@ class MainActivity : AppCompatActivity() {
         )
         return wv
     }
+
+    private fun currentKey(): String? {
+        val id = activeId ?: return null
+        val url = webViews[id]?.url ?: return null
+        return WatchStore.key(id, url)
+    }
+
+    private fun updateWatchBtn() {
+        val key = currentKey()
+        val on = key != null && WatchStore.has(this, key)
+        watchBtn.text = if (on) "● dipantau" else "pantau"
+        watchBtn.setTextColor(ContextCompat.getColor(this, if (on) R.color.accent else R.color.text_muted))
+    }
+
+    private fun toggleWatch() {
+        val key = currentKey() ?: return toast("buka chat dulu")
+        if (WatchStore.has(this, key)) {
+            WatchStore.remove(this, key)
+            toast("pemantauan dimatikan")
+        } else {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            WatchStore.add(this, key)
+            toast("chat ini dipantau. notif muncul pas muse selesai")
+        }
+        WatchService.sync(this)
+        applyLifecycle()
+        updateWatchBtn()
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     private fun promptAdd() {
         val input = EditText(this).apply { hint = "nama akun" }
@@ -214,19 +289,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSettings() {
         highlight(navSettings)
-        val input = EditText(this).apply {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, 0)
+        }
+        val urlIn = EditText(this).apply {
             setText(store.baseUrl)
             hint = "https://..."
         }
+        val selIn = EditText(this).apply {
+            setText(store.busySel)
+            hint = "selector tombol stop (opsional), contoh: button[aria-label=Stop]"
+        }
+        box.addView(urlIn)
+        box.addView(selIn)
+
         AlertDialog.Builder(this)
-            .setTitle("url muse")
-            .setView(input)
+            .setTitle("setting")
+            .setView(box)
             .setPositiveButton("simpan") { _, _ ->
-                val url = input.text.toString().trim()
-                if (url.startsWith("https://")) {
-                    store.baseUrl = url
-                    Toast.makeText(this, "tersimpan. akun baru pakai url ini", Toast.LENGTH_SHORT).show()
-                }
+                val url = urlIn.text.toString().trim()
+                if (url.startsWith("https://")) store.baseUrl = url
+                store.busySel = selIn.text.toString().trim()
+                toast("tersimpan. akun baru pakai url ini")
             }
             .setNegativeButton("batal", null)
             .setOnDismissListener { if (activeId != null) highlight(navChat) }
@@ -251,10 +337,16 @@ class MainActivity : AppCompatActivity() {
         accounts.removeAll { it.id == acc.id }
         store.save(accounts)
 
+        WatchStore.all(this).filter { it.startsWith(acc.id + "|") }.forEach { WatchStore.remove(this, it) }
+        WatchService.sync(this)
+
         if (activeId == acc.id) {
             activeId = null
             val next = accounts.firstOrNull()
-            if (next != null) activate(next.id) else titleView.text = "belum ada akun"
+            if (next != null) activate(next.id) else {
+                titleView.text = "belum ada akun"
+                updateWatchBtn()
+            }
         }
     }
 
@@ -270,14 +362,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        webViews.values.forEach { it.onPause() }
-        webViews.values.firstOrNull()?.pauseTimers() // timer JS global, cukup sekali
+        // kalau ada yang dipantau, webview dibiarin jalan biar deteksi tetap hidup
+        if (WatchStore.all(this).isEmpty()) {
+            webViews.values.forEach { it.onPause() }
+            webViews.values.firstOrNull()?.pauseTimers()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         webViews.values.firstOrNull()?.resumeTimers()
-        activeId?.let { webViews[it]?.onResume() }
+        applyLifecycle()
+        updateWatchBtn()
     }
 
     override fun onDestroy() {
