@@ -10,8 +10,10 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -50,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var activeId: String? = null
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPerm: PermissionRequest? = null
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
@@ -58,6 +61,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val mediaPerm = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val req = pendingPerm ?: return@registerForActivityResult
+        pendingPerm = null
+        val granted = req.resources.filter { grantedFor(it) }.toTypedArray()
+        if (granted.isEmpty()) req.deny() else req.grant(granted)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,6 +153,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun has(perm: String) =
+        ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+
+    private fun grantedFor(resource: String): Boolean = when (resource) {
+        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> has(Manifest.permission.CAMERA)
+        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> has(Manifest.permission.RECORD_AUDIO)
+        else -> false
+    }
+
     private fun createWebView(acc: Account): WebView {
         val wv = WebView(this)
         ProfileManager.bind(wv, acc.id)
@@ -158,10 +177,22 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+        BrowserFeatures.configure(wv)
 
         wv.addJavascriptInterface(WatchBridge(acc.id, applicationContext), "MuseHub")
+        wv.setDownloadListener(BrowserFeatures.downloads(this))
 
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                val host = Uri.parse(store.baseUrl).host
+                if (BrowserFeatures.isExternal(url, host)) {
+                    BrowserFeatures.openExternal(this@MainActivity, url)
+                    return true
+                }
+                return false
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 progress.visibility = View.GONE
                 view?.evaluateJavascript("window.__mhBusySel=${JSONObject.quote(store.busySel)};", null)
@@ -174,6 +205,53 @@ class MainActivity : AppCompatActivity() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 progress.progress = newProgress
                 progress.visibility = if (newProgress < 100) View.VISIBLE else View.GONE
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val supported = request.resources.filter {
+                    it == PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                }
+                if (supported.isEmpty()) {
+                    request.deny()
+                    return
+                }
+                val need = supported.mapNotNull {
+                    when (it) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE -> Manifest.permission.CAMERA
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE -> Manifest.permission.RECORD_AUDIO
+                        else -> null
+                    }
+                }.distinct()
+
+                if (need.all { has(it) }) {
+                    request.grant(supported.toTypedArray())
+                    return
+                }
+                pendingPerm?.deny()
+                pendingPerm = request
+                mediaPerm.launch(need.toTypedArray())
+            }
+
+            // popup dari muse dibuka di browser HP
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                val temp = WebView(this@MainActivity)
+                temp.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                        val url = req?.url?.toString() ?: return true
+                        BrowserFeatures.openExternal(this@MainActivity, url)
+                        v?.destroy()
+                        return true
+                    }
+                }
+                transport.webView = temp
+                resultMsg.sendToTarget()
+                return true
             }
 
             override fun onShowFileChooser(
@@ -234,9 +312,7 @@ class MainActivity : AppCompatActivity() {
             WatchStore.remove(this, key)
             toast("pemantauan dimatikan")
         } else {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
+            if (Build.VERSION.SDK_INT >= 33 && !has(Manifest.permission.POST_NOTIFICATIONS)) {
                 notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
             WatchStore.add(this, key)
@@ -300,7 +376,7 @@ class MainActivity : AppCompatActivity() {
         }
         val selIn = EditText(this).apply {
             setText(store.busySel)
-            hint = "selector tombol stop (opsional), contoh: button[aria-label=Stop]"
+            hint = "selector tombol stop (opsional)"
         }
         box.addView(urlIn)
         box.addView(selIn)
@@ -362,7 +438,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // kalau ada yang dipantau, webview dibiarin jalan biar deteksi tetap hidup
         if (WatchStore.all(this).isEmpty()) {
             webViews.values.forEach { it.onPause() }
             webViews.values.firstOrNull()?.pauseTimers()
@@ -379,6 +454,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
+        pendingPerm?.deny()
+        pendingPerm = null
         webViews.values.forEach { it.destroy() }
         webViews.clear()
         super.onDestroy()
